@@ -1,0 +1,17 @@
+fastapi
+uvicorn[standard]
+websockets
+sqlalchemy
+alembic
+redis
+cryptography
+python-multipart
+aiofiles
+psycopg2-binary
+pydantic
+pydantic-settings
+python-jose
+passlib
+bcrypt
+pytest
+pytest-asyncio
