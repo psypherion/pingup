@@ -1,0 +1,12 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* CRT / terminal look */
+.terminal {
+  background: #000;
+  color: #00ff41;
+  font-family: 'JetBrains Mono', monospace;
+  min-height: 100vh;
+  padding: 20px;
+}

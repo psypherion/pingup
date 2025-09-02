@@ -1,130 +1,167 @@
-from fastapi import WebSocket, WebSocketDisconnect
-from sqlalchemy.orm import Session
+from fastapi import WebSocket
+from datetime import datetime
 from typing import Dict, List, Set
-import json
-import asyncio
-import logging
-from datetime import datetime, timedelta
-import uuid
-import hashlib
-import secrets
+import json, logging
 
-from .services.channel_service import ChannelService
-from .models.database import Channel, Participant, Message
 from .database import SessionLocal
+from .services.channel_service import ChannelService
+from .models.database import Channel
 from .crypto.protocols import PingupCryptoProtocol, CryptographicError
 
-# Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+
 class CryptoConnectionManager:
-    """Enhanced WebSocket connection manager with cryptographic integration"""
-    
+    """WebSocket connection manager with end-to-end encryption support"""
+
     def __init__(self):
-        # Active WebSocket connections by room
         self.active_connections: Dict[str, List[WebSocket]] = {}
-        # Participant hash to WebSocket mapping
-        self.participant_connections: Dict[str, WebSocket] = {}
-        # Connection metadata
         self.connection_metadata: Dict[WebSocket, Dict] = {}
-        # Room participant tracking
         self.room_participants: Dict[str, Set[str]] = {}
+        self.participant_connections: Dict[str, WebSocket] = {}
+        self.crypto_protocol: PingupCryptoProtocol | None = None
+
+    # ---------- Internal Utilities --------------------------------------------
+    async def _broadcast(self, room: str, msg: dict):
+        """Send message to all active connections in a room"""
+        if room not in self.active_connections:
+            return
+        dead: list[WebSocket] = []
+        data = json.dumps(msg)
+        for ws in self.active_connections[room]:
+            try:
+                await ws.send_text(data)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.disconnect(ws, room)
+
+    async def broadcast_to_room(self, room: str, msg: dict):
+        """Legacy compatibility method"""
+        await self._broadcast(room, msg)
+
+    async def _send_terminal(self, ws: WebSocket, msg: dict):
+        """Send terminal-styled message to specific WebSocket"""
+        msg.update({
+            "terminal_style": True,
+            "ascii_border": msg.get("type") in {"crypto_initialized", "crypto_operation"},
+        })
+        try:
+            await ws.send_text(json.dumps(msg))
+        except Exception as e:
+            logger.warning(f"Failed to send terminal message: {e}")
+
+    # ---------- Connection Lifecycle ------------------------------------------
+    async def connect(self, ws: WebSocket, room: str):
+        """Accept new WebSocket connection and send welcome message"""
+        await ws.accept()
         
-        # Crypto protocol instance
-        self.crypto_protocol = None
-    
-    async def connect(self, websocket: WebSocket, room_id: str):
-        """Accept new WebSocket connection with crypto initialization"""
-        await websocket.accept()
-        
-        if room_id not in self.active_connections:
-            self.active_connections[room_id] = []
-            self.room_participants[room_id] = set()
+        # Initialize room tracking
+        if room not in self.active_connections:
+            self.active_connections[room] = []
+            self.room_participants[room] = set()
             
-        self.active_connections[room_id].append(websocket)
+        self.active_connections[room].append(ws)
         
-        # Initialize connection metadata
-        self.connection_metadata[websocket] = {
-            "room_id": room_id,
+        # Track connection metadata
+        self.connection_metadata[ws] = {
+            "room_id": room,
             "connected_at": datetime.utcnow(),
             "participant_hash": None,
             "authenticated": False,
             "crypto_enabled": False
         }
         
-        logger.info(f"New WebSocket connection to room {room_id}")
+        logger.info(f"New WebSocket in room {room}")
         
-        # Send welcome message with crypto status
-        await self._send_terminal_message(websocket, {
+        # Send welcome message
+        await self._send_terminal(ws, {
             "type": "system_status",
             "message": "CONNECTION_ESTABLISHED",
-            "room_id": room_id,
+            "room_id": room,
             "timestamp": datetime.utcnow().isoformat(),
             "status": "awaiting_authentication",
             "crypto_ready": True,
             "encryption": "AES-256-GCM",
-            "key_derivation": "HKDF-SHA256"
+            "key_derivation": "HKDF-SHA256",
         })
-    
-    async def authenticate_participant(self, websocket: WebSocket, room_id: str, secret_code: str) -> Dict:
-        """Authenticate participant and initialize crypto if threshold reached"""
+
+    def disconnect(self, ws: WebSocket, room: str):
+        """Handle WebSocket disconnection and cleanup"""
+        # Remove from active connections
+        if room in self.active_connections and ws in self.active_connections[room]:
+            self.active_connections[room].remove(ws)
+            
+        # Clean up metadata and participant tracking
+        meta = self.connection_metadata.pop(ws, {})
+        p_hash = meta.get("participant_hash")
+        if p_hash:
+            self.participant_connections.pop(p_hash, None)
+            if room in self.room_participants:
+                self.room_participants[room].discard(p_hash)
+                
+        logger.info(f"WebSocket disconnected from room {room}")
+        
+        # Clean up empty rooms
+        if room in self.active_connections and not self.active_connections[room]:
+            del self.active_connections[room]
+            self.room_participants.pop(room, None)
+
+    # ---------- Authentication & Crypto Bootstrap ----------------------------
+    async def authenticate_participant(self, ws: WebSocket, room: str, code: str):
+        """Authenticate participant and initialize crypto when threshold reached"""
         db = SessionLocal()
         try:
-            channel_service = ChannelService(db)
+            service = ChannelService(db)
             self.crypto_protocol = PingupCryptoProtocol(db)
             
-            # Get connection metadata
+            # Attempt to join channel
             connection_info = {
-                "connected_at": self.connection_metadata[websocket]["connected_at"].isoformat(),
+                "connected_at": self.connection_metadata[ws]["connected_at"].isoformat(),
                 "websocket_active": True,
                 "crypto_enabled": True
             }
             
-            # Attempt to join channel
-            result = channel_service.join_channel(
-                room_link=room_id,
-                secret_code=secret_code,
+            result = service.join_channel(
+                room_link=room,
+                secret_code=code,
                 connection_info=connection_info
             )
             
-            participant_hash = result["participant_hash"]
+            p_hash = result["participant_hash"]
             
             # Update connection tracking
-            self.connection_metadata[websocket].update({
-                "participant_hash": participant_hash,
+            self.connection_metadata[ws].update({
+                "participant_hash": p_hash,
                 "authenticated": True,
-                "authenticated_at": datetime.utcnow()
+                "authenticated_at": datetime.utcnow(),
             })
+            self.participant_connections[p_hash] = ws
+            self.room_participants[room].add(p_hash)
             
-            self.participant_connections[participant_hash] = websocket
-            self.room_participants[room_id].add(participant_hash)
-            
-            # Send authentication success with crypto details
-            await self._send_terminal_message(websocket, {
+            # Send authentication success
+            await self._send_terminal(ws, {
                 "type": "authentication_success",
                 "message": "CODE_VERIFIED_PARTICIPANT_AUTHENTICATED",
-                "participant_hash": participant_hash,
+                "participant_hash": p_hash,
                 "timestamp": datetime.utcnow().isoformat(),
-                "crypto_status": "AWAITING_CHANNEL_ACTIVATION"
+                "crypto_status": "AWAITING_CHANNEL_ACTIVATION",
             })
             
-            # Check if we can initialize crypto (2+ participants)
+            # Initialize crypto when threshold reached (2+ participants)
             if result["can_chat"] and result["channel_status"] == "active":
                 try:
-                    # Get channel from database
-                    channel = db.query(Channel).filter(Channel.room_link == room_id).first()
+                    channel = db.query(Channel).filter(Channel.room_link == room).first()
+                    crypto_res = self.crypto_protocol.initialize_channel_crypto(str(channel.id))
                     
-                    # Initialize cryptographic system
-                    crypto_result = self.crypto_protocol.initialize_channel_crypto(str(channel.id))
-                    
-                    # Update connection metadata
-                    for conn in self.active_connections[room_id]:
+                    # Mark all connections in room as crypto-enabled
+                    for conn in self.active_connections[room]:
                         if conn in self.connection_metadata:
                             self.connection_metadata[conn]["crypto_enabled"] = True
                     
-                    # Send crypto initialization broadcast
-                    await self.broadcast_crypto_status(room_id, {
+                    # Broadcast crypto initialization
+                    await self.broadcast_crypto_status(room, {
                         "type": "crypto_initialized",
                         "message": "🔒 CHANNEL_SECURED_ENCRYPTION_ACTIVE",
                         "participant_count": result["participant_count"],
@@ -132,203 +169,170 @@ class CryptoConnectionManager:
                         "encryption": "AES-256-GCM",
                         "key_derivation": "HKDF-SHA256",
                         "perfect_forward_secrecy": True,
-                        "session_keys_generated": len(crypto_result["session_keys"]),
-                        "timestamp": datetime.utcnow().isoformat()
+                        "session_keys_generated": len(crypto_res["session_keys"]),
+                        "timestamp": datetime.utcnow().isoformat(),
                     })
                     
                 except CryptographicError as e:
                     logger.error(f"Crypto initialization failed: {e}")
-                    await self._send_terminal_message(websocket, {
+                    await self._send_terminal(ws, {
                         "type": "crypto_error",
                         "message": "CRYPTOGRAPHIC_INITIALIZATION_FAILED",
                         "error": str(e),
-                        "timestamp": datetime.utcnow().isoformat()
+                        "timestamp": datetime.utcnow().isoformat(),
                     })
             
             # Broadcast participant joined
-            await self.broadcast_to_room(room_id, {
+            await self._broadcast(room, {
                 "type": "participant_joined",
                 "participant_count": result["participant_count"],
                 "can_chat": result["can_chat"],
                 "channel_status": result["channel_status"],
                 "timestamp": result["timestamp"],
-                "system_message": f"PARTICIPANT_{len(self.room_participants[room_id])}_AUTHENTICATED"
+                "system_message": f"PARTICIPANT_{len(self.room_participants[room])}_AUTHENTICATED",
             })
             
             return result
             
         except ValueError as e:
-            # Send authentication failure
-            await self._send_terminal_message(websocket, {
+            await self._send_terminal(ws, {
                 "type": "authentication_error",
                 "message": str(e).upper().replace(" ", "_"),
                 "timestamp": datetime.utcnow().isoformat(),
-                "error_code": "AUTH_FAILED"
+                "error_code": "AUTH_FAILED",
             })
             raise e
-            
         finally:
             db.close()
-    
-    async def handle_encrypted_message(self, websocket: WebSocket, message_data: Dict):
-        """Handle incoming message with end-to-end encryption"""
-        if websocket not in self.connection_metadata:
-            return
-            
-        metadata = self.connection_metadata[websocket]
-        if not metadata.get("authenticated") or not metadata.get("crypto_enabled"):
-            await self._send_terminal_message(websocket, {
+
+    async def broadcast_crypto_status(self, room: str, msg: dict):
+        """Broadcast cryptographic status updates with terminal styling"""
+        msg.update({
+            "terminal_style": True,
+            "ascii_border": True,
+            "crypto_operation": True,
+        })
+        await self._broadcast(room, msg)
+
+    # ---------- Encrypted Messaging -------------------------------------------
+    async def handle_encrypted_message(self, ws: WebSocket, data: dict):
+        """Handle incoming message using the same crypto protocol instance"""
+        meta = self.connection_metadata.get(ws)
+        if not (meta and meta["authenticated"] and meta["crypto_enabled"]):
+            await self._send_terminal(ws, {
                 "type": "error",
                 "message": "ENCRYPTION_NOT_INITIALIZED",
-                "timestamp": datetime.utcnow().isoformat()
+                "timestamp": datetime.utcnow().isoformat(),
             })
             return
-            
-        room_id = metadata["room_id"]
-        participant_hash = metadata["participant_hash"]
+
+        room, p_hash = meta["room_id"], meta["participant_hash"]
+        logger.info(f"Processing encrypted message: room={room}, participant={p_hash[:8]}...")
         
         db = SessionLocal()
         try:
-            # Get channel
-            channel = db.query(Channel).filter(Channel.room_link == room_id).first()
-            if not channel or channel.status != "active":
-                await self._send_terminal_message(websocket, {
+            channel = db.query(Channel).filter(Channel.room_link == room).first()
+            if not channel:
+                logger.error(f"Channel not found for room {room}")
+                await self._send_terminal(ws, {
                     "type": "error",
-                    "message": "CHANNEL_NOT_ACTIVE",
-                    "timestamp": datetime.utcnow().isoformat()
+                    "message": "CHANNEL_NOT_FOUND",
+                    "timestamp": datetime.utcnow().isoformat(),
                 })
                 return
+                
+            logger.info(f"Channel found: id={channel.id}, status={channel.status}")
             
-            # Initialize crypto protocol
-            crypto_protocol = PingupCryptoProtocol(db)
+            if channel.status != "active":
+                logger.warning(f"Channel {channel.id} is not active: {channel.status}")
+                await self._send_terminal(ws, {
+                    "type": "error",
+                    "message": "CHANNEL_NOT_ACTIVE",
+                    "timestamp": datetime.utcnow().isoformat(),
+                })
+                return
+
+            # Use the existing crypto protocol instance (don't create new one!)
+            if self.crypto_protocol is None:
+                self.crypto_protocol = PingupCryptoProtocol(db)
+                
+            engine = self.crypto_protocol  # Reuse the same instance that has the keys
+            message_content = data.get("content", "")
+            logger.info(f"Attempting to encrypt message: '{message_content}' for channel {channel.id}")
             
-            # Encrypt and store message
-            message_content = message_data.get("content", "")
-            encryption_result = crypto_protocol.encrypt_and_store_message(
-                channel_id=str(channel.id),
-                sender_hash=participant_hash,
-                plaintext=message_content,
-                message_type=message_data.get("type", "text")
-            )
-            
-            # Broadcast encrypted message to all participants
-            broadcast_message = {
+            # Try encryption with the same instance that has the keys
+            try:
+                enc = engine.encrypt_and_store_message(
+                    channel_id=str(channel.id),
+                    sender_hash=p_hash,
+                    plaintext=message_content,
+                    message_type=data.get("type", "text"),
+                )
+                logger.info(f"Encryption successful: message_id={enc['message_id']}")
+                
+            except CryptographicError as e:
+                error_msg = str(e)
+                logger.error(f"CryptographicError: {error_msg}")
+                
+                if "Channel crypto not initialized" in error_msg:
+                    logger.warning(f"Re-initializing crypto for channel {channel.id}")
+                    # Re-initialize using the SAME protocol instance
+                    engine.initialize_channel_crypto(str(channel.id))
+                    enc = engine.encrypt_and_store_message(
+                        channel_id=str(channel.id),
+                        sender_hash=p_hash,
+                        plaintext=message_content,
+                        message_type=data.get("type", "text"),
+                    )
+                    logger.info(f"Retry encryption successful: message_id={enc['message_id']}")
+                else:
+                    logger.error(f"Non-recoverable crypto error: {error_msg}")
+                    raise
+
+            # Broadcast successful encryption
+            await self._broadcast(room, {
                 "type": "encrypted_message",
-                "message_id": encryption_result["message_id"],
-                "content": message_content,  # In production, clients would decrypt this
-                "sender_hash": participant_hash[:8] + "...",
-                "algorithm": encryption_result["algorithm"],
-                "timestamp": encryption_result["timestamp"],
-                "expires_at": encryption_result["expires_at"],
-                "perfect_forward_secrecy": encryption_result["perfect_forward_secrecy"],
-                "encryption_status": "🔒 ENCRYPTED_AES256GCM"
-            }
+                "message_id": enc["message_id"],
+                "content": message_content,
+                "sender_hash": p_hash[:8] + "...",
+                "algorithm": enc["algorithm"],
+                "timestamp": enc["timestamp"],
+                "expires_at": enc["expires_at"],
+                "perfect_forward_secrecy": enc["perfect_forward_secrecy"],
+                "encryption_status": "🔒 ENCRYPTED_AES256GCM",
+            })
             
-            await self.broadcast_to_room(room_id, broadcast_message)
-            
-            # Send crypto operation status
-            await self._send_terminal_message(websocket, {
+            await self._send_terminal(ws, {
                 "type": "crypto_operation",
                 "operation": "MESSAGE_ENCRYPTED",
                 "algorithm": "AES-256-GCM",
                 "key_derivation": "HKDF-SHA256",
-                "message_id": encryption_result["message_id"],
-                "timestamp": datetime.utcnow().isoformat()
+                "message_id": enc["message_id"],
+                "timestamp": datetime.utcnow().isoformat(),
             })
             
+            logger.info(f"Message broadcast successful for channel {channel.id}")
+            
         except CryptographicError as e:
-            logger.error(f"Message encryption failed: {e}")
-            await self._send_terminal_message(websocket, {
+            logger.error(f"Final crypto error: {e}")
+            await self._send_terminal(ws, {
                 "type": "crypto_error",
                 "message": "MESSAGE_ENCRYPTION_FAILED",
                 "error": str(e),
-                "timestamp": datetime.utcnow().isoformat()
+                "timestamp": datetime.utcnow().isoformat(),
             })
         except Exception as e:
-            logger.error(f"Error handling encrypted message: {e}")
-            await self._send_terminal_message(websocket, {
+            logger.error(f"Unexpected error in message handling: {e}")
+            logger.error("Full traceback:", exc_info=True)
+            await self._send_terminal(ws, {
                 "type": "error",
                 "message": "MESSAGE_PROCESSING_FAILED",
-                "timestamp": datetime.utcnow().isoformat()
+                "error": str(e),
+                "timestamp": datetime.utcnow().isoformat(),
             })
         finally:
             db.close()
-    
-    async def broadcast_crypto_status(self, room_id: str, crypto_message: Dict):
-        """Broadcast cryptographic status updates with terminal styling"""
-        if room_id not in self.active_connections:
-            return
-        
-        # Add terminal styling for crypto messages
-        crypto_message.update({
-            "terminal_style": True,
-            "ascii_border": True,
-            "crypto_operation": True
-        })
-        
-        message_json = json.dumps(crypto_message)
-        
-        # Send to all active connections in room
-        disconnected_connections = []
-        for connection in self.active_connections[room_id]:
-            try:
-                await connection.send_text(message_json)
-            except Exception as e:
-                logger.warning(f"Failed to send crypto message to connection: {e}")
-                disconnected_connections.append(connection)
-        
-        # Clean up disconnected connections
-        for connection in disconnected_connections:
-            self.disconnect(connection, room_id)
-    
-    async def _send_terminal_message(self, websocket: WebSocket, message: Dict):
-        """Send terminal-styled message to specific WebSocket"""
-        message.update({
-            "terminal_style": True,
-            "ascii_border": True if message.get("type") in ["crypto_initialized", "crypto_operation"] else False
-        })
-        
-        try:
-            await websocket.send_text(json.dumps(message))
-        except Exception as e:
-            logger.warning(f"Failed to send terminal message: {e}")
-    
-    # ... (rest of the connection management methods remain the same)
-    
-    def disconnect(self, websocket: WebSocket, room_id: str):
-        """Handle WebSocket disconnection with crypto cleanup"""
-        if room_id in self.active_connections:
-            if websocket in self.active_connections[room_id]:
-                self.active_connections[room_id].remove(websocket)
-                
-        # Clean up participant tracking
-        if websocket in self.connection_metadata:
-            participant_hash = self.connection_metadata[websocket].get("participant_hash")
-            if participant_hash:
-                self.participant_connections.pop(participant_hash, None)
-                if room_id in self.room_participants:
-                    self.room_participants[room_id].discard(participant_hash)
-                    
-        # Clean up metadata
-        self.connection_metadata.pop(websocket, None)
-        
-        logger.info(f"WebSocket disconnected from room {room_id}")
-        
-        # Clean up empty rooms and destroy crypto material
-        if room_id in self.active_connections and not self.active_connections[room_id]:
-            del self.active_connections[room_id]
-            self.room_participants.pop(room_id, None)
-            
-            # Destroy cryptographic material for security
-            if self.crypto_protocol:
-                try:
-                    db = SessionLocal()
-                    channel = db.query(Channel).filter(Channel.room_link == room_id).first()
-                    if channel:
-                        self.crypto_protocol.destroy_channel_keys(str(channel.id))
-                    db.close()
-                except Exception as e:
-                    logger.error(f"Failed to destroy crypto material: {e}")
+
 
 # Global connection manager instance
 manager = CryptoConnectionManager()
